@@ -200,7 +200,8 @@ def gateway(
         workspace=config.workspace_path,
         model=config.agents.defaults.model,
         max_iterations=config.agents.defaults.max_tool_iterations,
-        brave_api_key=config.tools.web.search.api_key or None
+        brave_api_key=config.tools.web.search.api_key or None,
+        usage_config=config.usage,  # Enable budget alerts
     )
     
     # Create cron service
@@ -305,7 +306,8 @@ def agent(
         bus=bus,
         provider=provider,
         workspace=config.workspace_path,
-        brave_api_key=config.tools.web.search.api_key or None
+        brave_api_key=config.tools.web.search.api_key or None,
+        usage_config=config.usage,  # Enable budget alerts
     )
     
     if message:
@@ -597,6 +599,233 @@ def cron_run(
         console.print(f"[green]✓[/green] Job executed")
     else:
         console.print(f"[red]Failed to run job {job_id}[/red]")
+
+
+# ============================================================================
+# Usage Commands
+# ============================================================================
+
+
+@app.command()
+def usage(
+    days: int = typer.Option(7, "--days", "-d", help="Number of days to show"),
+    today_only: bool = typer.Option(False, "--today", "-t", help="Show today only"),
+    by_model: bool = typer.Option(False, "--by-model", "-m", help="Show breakdown by model"),
+    by_channel: bool = typer.Option(False, "--by-channel", "-c", help="Show breakdown by channel"),
+):
+    """Show token usage and cost statistics."""
+    from nanobot.config.loader import load_config
+    from nanobot.usage import UsageTracker
+    
+    tracker = UsageTracker()
+    config = load_config()
+    
+    if today_only:
+        _print_today_usage(tracker, config, by_model, by_channel)
+    else:
+        _print_usage_summary(tracker, days, config, by_model, by_channel)
+
+
+def _format_tokens(n: int) -> str:
+    """Format token count with thousands separator."""
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    elif n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def _check_budget_warning(tracker, config) -> None:
+    """Check and display budget warnings if thresholds are exceeded."""
+    usage_config = config.usage
+    
+    # Skip if no budgets configured
+    if usage_config.daily_budget_usd <= 0 and usage_config.monthly_budget_usd <= 0:
+        return
+    
+    warnings = []
+    
+    # Check daily budget
+    if usage_config.daily_budget_usd > 0:
+        today = tracker.get_today()
+        daily_pct = (today.total_cost_usd / usage_config.daily_budget_usd) * 100
+        
+        if daily_pct >= 100:
+            warnings.append(
+                f"[red bold]⚠ DAILY BUDGET EXCEEDED![/red bold] "
+                f"${today.total_cost_usd:.4f} / ${usage_config.daily_budget_usd:.4f} "
+                f"({daily_pct:.1f}%)"
+            )
+        elif daily_pct >= usage_config.warn_at_percent:
+            warnings.append(
+                f"[yellow]⚠ Daily budget warning:[/yellow] "
+                f"${today.total_cost_usd:.4f} / ${usage_config.daily_budget_usd:.4f} "
+                f"({daily_pct:.1f}%)"
+            )
+    
+    # Check monthly budget
+    if usage_config.monthly_budget_usd > 0:
+        monthly_cost = tracker.get_monthly_cost()
+        monthly_pct = (monthly_cost / usage_config.monthly_budget_usd) * 100
+        
+        if monthly_pct >= 100:
+            warnings.append(
+                f"[red bold]⚠ MONTHLY BUDGET EXCEEDED![/red bold] "
+                f"${monthly_cost:.4f} / ${usage_config.monthly_budget_usd:.2f} "
+                f"({monthly_pct:.1f}%)"
+            )
+        elif monthly_pct >= usage_config.warn_at_percent:
+            warnings.append(
+                f"[yellow]⚠ Monthly budget warning:[/yellow] "
+                f"${monthly_cost:.4f} / ${usage_config.monthly_budget_usd:.2f} "
+                f"({monthly_pct:.1f}%)"
+            )
+    
+    # Display warnings
+    if warnings:
+        console.print()
+        for w in warnings:
+            console.print(w)
+
+
+def _print_grouped_table(
+    title: str,
+    grouped_stats: dict,
+    sort_by: str = "cost_usd"
+) -> None:
+    """Print a table of grouped statistics."""
+    if not grouped_stats:
+        return
+    
+    # Sort by cost descending
+    sorted_items = sorted(
+        grouped_stats.values(),
+        key=lambda x: getattr(x, sort_by),
+        reverse=True
+    )
+    
+    console.print(f"\n[bold]{title}:[/bold]")
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("Name", style="cyan")
+    table.add_column("Requests", justify="right")
+    table.add_column("Tokens", justify="right")
+    table.add_column("Cost", justify="right", style="green")
+    table.add_column("%", justify="right", style="dim")
+    
+    total_cost = sum(s.cost_usd for s in sorted_items)
+    
+    for stats in sorted_items:
+        pct = (stats.cost_usd / total_cost * 100) if total_cost > 0 else 0
+        table.add_row(
+            stats.name,
+            str(stats.requests),
+            _format_tokens(stats.total_tokens),
+            f"${stats.cost_usd:.4f}",
+            f"{pct:.1f}%"
+        )
+    
+    console.print(table)
+
+
+def _print_today_usage(tracker, config, by_model: bool = False, by_channel: bool = False) -> None:
+    """Print today's usage statistics."""
+    from nanobot.usage import DailySummary
+    
+    summary = tracker.get_today()
+    
+    console.print(f"\n{__logo__} Token Usage - Today ({summary.date})")
+    console.print("═" * 50)
+    
+    if summary.total_requests == 0:
+        console.print("[dim]No usage recorded today.[/dim]")
+        return
+    
+    console.print(f"  Requests:     {summary.total_requests}")
+    console.print(
+        f"  Tokens:       {_format_tokens(summary.total_tokens)} "
+        f"[dim](in: {_format_tokens(summary.total_prompt_tokens)} / "
+        f"out: {_format_tokens(summary.total_completion_tokens)})[/dim]"
+    )
+    console.print(f"  Cost:         [green]${summary.total_cost_usd:.4f}[/green]")
+    console.print("═" * 50)
+    
+    # Show breakdowns if requested
+    if by_model:
+        _print_grouped_table("By Model", summary.by_model)
+    if by_channel:
+        _print_grouped_table("By Channel", summary.by_channel)
+    
+    # Check budget warnings
+    _check_budget_warning(tracker, config)
+
+
+def _print_usage_summary(tracker, days: int, config, by_model: bool = False, by_channel: bool = False) -> None:
+    """Print usage summary for multiple days."""
+    from nanobot.usage import DailySummary
+    
+    today = tracker.get_today()
+    aggregate = tracker.get_aggregate(days)
+    
+    console.print(f"\n{__logo__} Token Usage Summary")
+    console.print("═" * 50)
+    
+    # Today's stats
+    console.print(f"\n[bold]Today ({today.date}):[/bold]")
+    if today.total_requests == 0:
+        console.print("  [dim]No usage recorded today.[/dim]")
+    else:
+        console.print(f"  Requests:     {today.total_requests}")
+        console.print(
+            f"  Tokens:       {_format_tokens(today.total_tokens)} "
+            f"[dim](in: {_format_tokens(today.total_prompt_tokens)} / "
+            f"out: {_format_tokens(today.total_completion_tokens)})[/dim]"
+        )
+        console.print(f"  Cost:         [green]${today.total_cost_usd:.4f}[/green]")
+    
+    # Period stats
+    if days > 1:
+        console.print(f"\n[bold]Last {days} Days:[/bold]")
+        if aggregate.total_requests == 0:
+            console.print("  [dim]No usage recorded.[/dim]")
+        else:
+            console.print(f"  Requests:     {aggregate.total_requests}")
+            console.print(
+                f"  Tokens:       {_format_tokens(aggregate.total_tokens)} "
+                f"[dim](in: {_format_tokens(aggregate.total_prompt_tokens)} / "
+                f"out: {_format_tokens(aggregate.total_completion_tokens)})[/dim]"
+            )
+            console.print(f"  Cost:         [green]${aggregate.total_cost_usd:.4f}[/green]")
+    
+    console.print("\n" + "═" * 50)
+    
+    # Show breakdowns if requested (from aggregate data)
+    if by_model and aggregate.by_model:
+        _print_grouped_table("By Model", aggregate.by_model)
+    if by_channel and aggregate.by_channel:
+        _print_grouped_table("By Channel", aggregate.by_channel)
+    
+    # Show daily breakdown if there's data
+    summaries = tracker.get_range(days)
+    if summaries and len(summaries) > 1:
+        console.print("\n[bold]Daily Breakdown:[/bold]")
+        table = Table(show_header=True, header_style="bold")
+        table.add_column("Date", style="dim")
+        table.add_column("Requests", justify="right")
+        table.add_column("Tokens", justify="right")
+        table.add_column("Cost", justify="right", style="green")
+        
+        for s in summaries:
+            table.add_row(
+                s.date,
+                str(s.total_requests),
+                _format_tokens(s.total_tokens),
+                f"${s.total_cost_usd:.4f}"
+            )
+        
+        console.print(table)
+    
+    # Check budget warnings
+    _check_budget_warning(tracker, config)
 
 
 # ============================================================================

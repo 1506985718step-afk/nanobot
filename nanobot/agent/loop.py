@@ -17,8 +17,11 @@ from nanobot.agent.tools.shell import ExecTool
 from nanobot.agent.tools.web import WebSearchTool, WebFetchTool
 from nanobot.agent.tools.message import MessageTool
 from nanobot.agent.tools.spawn import SpawnTool
+from nanobot.agent.tools.usage import UsageTool
 from nanobot.agent.subagent import SubagentManager
 from nanobot.session.manager import SessionManager
+from nanobot.usage import UsageTracker, BudgetMonitor
+from nanobot.config.schema import UsageConfig
 
 
 class AgentLoop:
@@ -40,7 +43,8 @@ class AgentLoop:
         workspace: Path,
         model: str | None = None,
         max_iterations: int = 20,
-        brave_api_key: str | None = None
+        brave_api_key: str | None = None,
+        usage_config: UsageConfig | None = None,
     ):
         self.bus = bus
         self.provider = provider
@@ -52,6 +56,14 @@ class AgentLoop:
         self.context = ContextBuilder(workspace)
         self.sessions = SessionManager(workspace)
         self.tools = ToolRegistry()
+        self.tracker = UsageTracker()  # Token usage tracking
+        
+        # Budget monitor for automatic alerts
+        self.budget_monitor = BudgetMonitor(
+            tracker=self.tracker,
+            config=usage_config or UsageConfig(),
+        )
+        
         self.subagents = SubagentManager(
             provider=provider,
             workspace=workspace,
@@ -85,6 +97,13 @@ class AgentLoop:
         # Spawn tool (for subagents)
         spawn_tool = SpawnTool(manager=self.subagents)
         self.tools.register(spawn_tool)
+        
+        # Usage tool (for agent to query its own resource consumption)
+        usage_tool = UsageTool(
+            tracker=self.tracker,
+            config=self.budget_monitor.config,
+        )
+        self.tools.register(usage_tool)
     
     async def run(self) -> None:
         """Run the agent loop, processing messages from the bus."""
@@ -119,6 +138,28 @@ class AgentLoop:
         """Stop the agent loop."""
         self._running = False
         logger.info("Agent loop stopping")
+    
+    async def _check_budget_alert(self, channel: str, chat_id: str) -> None:
+        """
+        Check budget thresholds and send alert if exceeded.
+        
+        This is called after each LLM API call to proactively notify
+        the user when they're approaching or exceeding their budget.
+        """
+        alert = self.budget_monitor.check_budgets()
+        
+        if alert:
+            # Send alert message to the user
+            alert_msg = OutboundMessage(
+                channel=channel,
+                chat_id=chat_id,
+                content=alert.format_message(),
+            )
+            try:
+                await self.bus.publish_outbound(alert_msg)
+                logger.info(f"Budget alert sent: {alert.alert_type}")
+            except Exception as e:
+                logger.error(f"Failed to send budget alert: {e}")
     
     async def _process_message(self, msg: InboundMessage) -> OutboundMessage | None:
         """
@@ -169,6 +210,19 @@ class AgentLoop:
                 tools=self.tools.get_definitions(),
                 model=self.model
             )
+            
+            # Record token usage
+            if response.usage:
+                self.tracker.record(
+                    model=self.model,
+                    usage=response.usage,
+                    cost_usd=response.cost_usd,
+                    channel=msg.channel,
+                    session_key=msg.session_key,
+                )
+                
+                # Check budget and send alert if needed
+                await self._check_budget_alert(msg.channel, msg.chat_id)
             
             # Handle tool calls
             if response.has_tool_calls:
@@ -265,6 +319,16 @@ class AgentLoop:
                 tools=self.tools.get_definitions(),
                 model=self.model
             )
+            
+            # Record token usage
+            if response.usage:
+                self.tracker.record(
+                    model=self.model,
+                    usage=response.usage,
+                    cost_usd=response.cost_usd,
+                    channel=origin_channel,
+                    session_key=session_key,
+                )
             
             if response.has_tool_calls:
                 tool_call_dicts = [

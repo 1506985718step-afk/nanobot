@@ -1,5 +1,7 @@
 """LiteLLM provider implementation for multi-provider support."""
 
+import logging
+import math
 import os
 from typing import Any
 
@@ -7,6 +9,8 @@ import litellm
 from litellm import acompletion
 
 from nanobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
+
+logger = logging.getLogger(__name__)
 
 
 class LiteLLMProvider(LLMProvider):
@@ -159,11 +163,27 @@ class LiteLLMProvider(LLMProvider):
                 "total_tokens": response.usage.total_tokens,
             }
         
+        # Extract cost from LiteLLM response (uses live pricing from api.litellm.ai)
+        cost_usd = 0.0
+        if hasattr(response, "_hidden_params"):
+            raw_cost = response._hidden_params.get("response_cost", 0.0) or 0.0
+            # Validate cost is a valid non-negative finite number
+            if isinstance(raw_cost, (int, float)) and math.isfinite(raw_cost) and raw_cost >= 0:
+                cost_usd = float(raw_cost)
+            else:
+                logger.warning(f"Invalid response_cost value: {raw_cost}")
+            if cost_usd == 0.0:
+                logger.debug(
+                    "LiteLLM response_cost unavailable for this model; "
+                    "cost tracking may be incomplete"
+                )
+        
         return LLMResponse(
             content=message.content,
             tool_calls=tool_calls,
             finish_reason=choice.finish_reason or "stop",
             usage=usage,
+            cost_usd=cost_usd,
         )
     
     def get_default_model(self) -> str:
